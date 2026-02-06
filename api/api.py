@@ -12,8 +12,10 @@ import asyncio
 
 # Configure logging
 from api.logging_config import setup_logging
+from api.observability import setup_tracing
 
 setup_logging()
+setup_tracing()
 logger = logging.getLogger(__name__)
 
 
