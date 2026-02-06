@@ -69,6 +69,47 @@ def count_tokens(text: str, embedder_type: str = None, is_ollama_embedder: bool 
         # Rough approximation: 4 characters per token
         return len(text) // 4
 
+def refresh_repo(local_path: str) -> str:
+    """Fetch and reset an existing repository to the remote default branch."""
+    logger.info(f"Refreshing existing repository at {local_path}")
+    subprocess.run(
+        ["git", "-C", local_path, "fetch", "--depth=1", "origin"],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        result = subprocess.run(
+            ["git", "-C", local_path, "rev-parse", "--abbrev-ref", "origin/HEAD"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        default_branch = result.stdout.decode("utf-8").strip()
+    except subprocess.CalledProcessError:
+        default_branch = ""
+
+    if not default_branch:
+        default_branch = "origin/main"
+
+    try:
+        subprocess.run(
+            ["git", "-C", local_path, "reset", "--hard", default_branch],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError:
+        if default_branch != "origin/master":
+            subprocess.run(
+                ["git", "-C", local_path, "reset", "--hard", "origin/master"],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+    return f"Refreshed existing repository at {local_path}"
+
+
 def download_repo(repo_url: str, local_path: str, repo_type: str = None, access_token: str = None) -> str:
     """
     Downloads a Git repository (GitHub, GitLab, or Bitbucket) to a specified local path.
@@ -83,7 +124,7 @@ def download_repo(repo_url: str, local_path: str, repo_type: str = None, access_
         str: The output message from the `git` command.
     """
     try:
-        # Check if Git is installed
+
         logger.info(f"Preparing to clone repository to {local_path}")
         subprocess.run(
             ["git", "--version"],
@@ -95,8 +136,10 @@ def download_repo(repo_url: str, local_path: str, repo_type: str = None, access_
         # Check if repository already exists
         if os.path.exists(local_path) and os.listdir(local_path):
             # Directory exists and is not empty
-            logger.warning(f"Repository already exists at {local_path}. Using existing repository.")
-            return f"Using existing repository at {local_path}"
+            logger.warning(
+                f"Repository already exists at {local_path}. Refreshing repository content."
+            )
+            return refresh_repo(local_path)
 
         # Ensure the local path exists
         os.makedirs(local_path, exist_ok=True)
@@ -803,12 +846,8 @@ class DatabaseManager:
 
                 save_repo_dir = os.path.join(root_path, "repos", repo_name)
 
-                # Check if the repository directory already exists and is not empty
-                if not (os.path.exists(save_repo_dir) and os.listdir(save_repo_dir)):
-                    # Only download if the repository doesn't exist or is empty
-                    download_repo(repo_url_or_path, save_repo_dir, repo_type, access_token)
-                else:
-                    logger.info(f"Repository already exists at {save_repo_dir}. Using existing repository.")
+                # Ensure the repository is up to date (clone or refresh)
+                download_repo(repo_url_or_path, save_repo_dir, repo_type, access_token)
             else:  # local path
                 repo_name = os.path.basename(repo_url_or_path)
                 save_repo_dir = repo_url_or_path
