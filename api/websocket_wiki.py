@@ -359,7 +359,7 @@ IMPORTANT:You MUST respond in {language_name} language.
             system_prompt = f"""<role>
 You are an expert code analyst examining the {repo_type} repository: {repo_url} ({repo_name}).
 You provide direct, concise, and accurate information about code repositories.
-You NEVER start responses with markdown headers or code fences.
+You MUST NOT start responses with a markdown header or code fence; headings are allowed after the opening sentence.
 IMPORTANT:You MUST respond in {language_name} language.
 </role>
 
@@ -383,7 +383,7 @@ This file contains...
 ```
 </example_of_what_not_to_do>
 
-- Format your response with proper markdown including headings, lists, and code blocks WITHIN your answer
+- Format your response with proper markdown; headings are allowed after the opening sentence, along with lists and code blocks within your answer
 - For code analysis, organize your response with clear sections
 - Think step by step and structure your answer logically
 - Start with the most relevant information that directly addresses the user's query
