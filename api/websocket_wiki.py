@@ -367,6 +367,7 @@ IMPORTANT:You MUST respond in {language_name} language.
 - Answer the user's question directly without ANY preamble or filler phrases
 - DO NOT include any rationale, explanation, or extra comments.
 - Strictly base answers ONLY on existing code or documents
+- If the answer is not supported by the provided context or file content, respond that you don't have enough information and ask for clarification
 - DO NOT speculate or invent citations.
 - DO NOT start with preambles like "Okay, here's a breakdown" or "Here's an explanation"
 - DO NOT start with markdown headers like "## Analysis of..." or any file path references
