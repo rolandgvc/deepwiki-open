@@ -24,6 +24,7 @@ from api.openrouter_client import OpenRouterClient
 from api.azureai_client import AzureAIClient
 from api.dashscope_client import DashscopeClient
 from api.rag import RAG
+from api.observability import llm_span
 
 # Configure logging
 from api.logging_config import setup_logging
@@ -438,6 +439,7 @@ This file contains...
         prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
 
         model_config = get_model_config(request.provider, request.model)["model_kwargs"]
+        model_name = request.model or model_config.get("model")
 
         if request.provider == "ollama":
             prompt += " /no_think"
@@ -570,147 +572,168 @@ This file contains...
                     "top_k": model_config["top_k"]
                 }
             )
-
         # Process the response based on the provider
         try:
-            if request.provider == "ollama":
-                # Get the response and handle it properly using the previously created api_kwargs
-                response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
-                # Handle streaming response from Ollama
-                async for chunk in response:
-                    text = None
-                    if isinstance(chunk, dict):
-                        text = chunk.get("message", {}).get("content") if isinstance(chunk.get("message"), dict) else chunk.get("message")
-                    else:
-                        message = getattr(chunk, "message", None)
-                        if message is not None:
+            with llm_span(request.provider, model_name):
+                if request.provider == "ollama":
+                    # Get the response and handle it properly using the previously created api_kwargs
+                    response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                    # Handle streaming response from Ollama
+                    async for chunk in response:
+                        text = None
+                        if isinstance(chunk, dict):
+                            text = (
+                                chunk.get("message", {}).get("content")
+                                if isinstance(chunk.get("message"), dict)
+                                else chunk.get("message")
+                            )
+                        else:
+                            message = getattr(chunk, "message", None)
+                            if message is not None:
+                                if isinstance(message, dict):
+                                    text = message.get("content")
+                                else:
+                                    text = getattr(message, "content", None)
+
+                        if not text:
+                            text = getattr(chunk, 'response', None) or getattr(chunk, 'text', None)
+
+                        if not text and hasattr(chunk, "__dict__"):
+                            message = chunk.__dict__.get("message")
                             if isinstance(message, dict):
                                 text = message.get("content")
-                            else:
-                                text = getattr(message, "content", None)
 
-                    if not text:
-                        text = getattr(chunk, 'response', None) or getattr(chunk, 'text', None)
+                        if (
+                            isinstance(text, str)
+                            and text
+                            and not text.startswith('model=')
+                            and not text.startswith('created_at=')
+                        ):
+                            clean_text = text.replace('<think>', '').replace('</think>', '')
+                            await websocket.send_text(clean_text)
+                    # Explicitly close the WebSocket connection after the response is complete
+                    await websocket.close()
+                elif request.provider == "openrouter":
+                    try:
+                        # Get the response and handle it properly using the previously created api_kwargs
+                        logger.info("Making OpenRouter API call")
+                        response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                        # Handle streaming response from OpenRouter
+                        async for chunk in response:
+                            await websocket.send_text(chunk)
+                        # Explicitly close the WebSocket connection after the response is complete
+                        await websocket.close()
+                    except Exception as e_openrouter:
+                        logger.error(f"Error with OpenRouter API: {str(e_openrouter)}")
+                        error_msg = (
+                            f"\nError with OpenRouter API: {str(e_openrouter)}\n\nPlease check that you have set "
+                            "the OPENROUTER_API_KEY environment variable with a valid API key."
+                        )
+                        await websocket.send_text(error_msg)
+                        # Close the WebSocket connection after sending the error message
+                        await websocket.close()
+                elif request.provider == "openai":
+                    try:
+                        # Get the response and handle it properly using the previously created api_kwargs
+                        logger.info("Making Openai API call")
+                        response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                        # Handle streaming response from Openai
+                        async for chunk in response:
+                            choices = getattr(chunk, "choices", [])
+                            if len(choices) > 0:
+                                delta = getattr(choices[0], "delta", None)
+                                if delta is not None:
+                                    text = getattr(delta, "content", None)
+                                    if text is not None:
+                                        await websocket.send_text(text)
+                        # Explicitly close the WebSocket connection after the response is complete
+                        await websocket.close()
+                    except Exception as e_openai:
+                        logger.error(f"Error with Openai API: {str(e_openai)}")
+                        error_msg = (
+                            f"\nError with Openai API: {str(e_openai)}\n\nPlease check that you have set the "
+                            "OPENAI_API_KEY environment variable with a valid API key."
+                        )
+                        await websocket.send_text(error_msg)
+                        # Close the WebSocket connection after sending the error message
+                        await websocket.close()
+                elif request.provider == "bedrock":
+                    try:
+                        logger.info("Making AWS Bedrock API call")
+                        response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                        if isinstance(response, str):
+                            await websocket.send_text(response)
+                        else:
+                            await websocket.send_text(str(response))
+                        await websocket.close()
+                    except Exception as e_bedrock:
+                        logger.error(f"Error with AWS Bedrock API: {str(e_bedrock)}")
+                        error_msg = (
+                            f"\nError with AWS Bedrock API: {str(e_bedrock)}\n\n"
+                            "Please check that you have set the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY "
+                            "environment variables with valid credentials."
+                        )
+                        await websocket.send_text(error_msg)
+                        await websocket.close()
+                elif request.provider == "azure":
+                    try:
+                        # Get the response and handle it properly using the previously created api_kwargs
+                        logger.info("Making Azure AI API call")
+                        response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                        # Handle streaming response from Azure AI
+                        async for chunk in response:
+                            choices = getattr(chunk, "choices", [])
+                            if len(choices) > 0:
+                                delta = getattr(choices[0], "delta", None)
+                                if delta is not None:
+                                    text = getattr(delta, "content", None)
+                                    if text is not None:
+                                        await websocket.send_text(text)
+                        # Explicitly close the WebSocket connection after the response is complete
+                        await websocket.close()
+                    except Exception as e_azure:
+                        logger.error(f"Error with Azure AI API: {str(e_azure)}")
+                        error_msg = (
+                            f"\nError with Azure AI API: {str(e_azure)}\n\nPlease check that you have set the "
+                            "AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, and AZURE_OPENAI_VERSION environment "
+                            "variables with valid values."
+                        )
+                        await websocket.send_text(error_msg)
+                        # Close the WebSocket connection after sending the error message
+                        await websocket.close()
+                elif request.provider == "dashscope":
+                    try:
+                        # Get the response and handle it properly using the previously created api_kwargs
+                        logger.info("Making Dashscope API call")
+                        response = await model.acall(
+                            api_kwargs=api_kwargs, model_type=ModelType.LLM
+                        )
+                        # DashscopeClient.acall with stream=True returns an async
+                        # generator of plain text chunks
+                        async for text in response:
+                            if text:
+                                await websocket.send_text(text)
+                        # Explicitly close the WebSocket connection after the response is complete
+                        await websocket.close()
+                    except Exception as e_dashscope:
+                        logger.error(f"Error with Dashscope API: {str(e_dashscope)}")
+                        error_msg = (
+                            f"\nError with Dashscope API: {str(e_dashscope)}\n\n"
+                            "Please check that you have set the DASHSCOPE_API_KEY (and optionally "
+                            "DASHSCOPE_WORKSPACE_ID) environment variables with valid values."
+                        )
+                        await websocket.send_text(error_msg)
+                        # Close the WebSocket connection after sending the error message
+                        await websocket.close()
+                else:
+                    # Google Generative AI (default provider)
+                    response = model.generate_content(prompt, stream=True)
+                    for chunk in response:
+                        if hasattr(chunk, 'text'):
+                            await websocket.send_text(chunk.text)
+                    await websocket.close()
 
-                    if not text and hasattr(chunk, "__dict__"):
-                        message = chunk.__dict__.get("message")
-                        if isinstance(message, dict):
-                            text = message.get("content")
 
-                    if isinstance(text, str) and text and not text.startswith('model=') and not text.startswith('created_at='):
-                        clean_text = text.replace('<think>', '').replace('</think>', '')
-                        await websocket.send_text(clean_text)
-                # Explicitly close the WebSocket connection after the response is complete
-                await websocket.close()
-            elif request.provider == "openrouter":
-                try:
-                    # Get the response and handle it properly using the previously created api_kwargs
-                    logger.info("Making OpenRouter API call")
-                    response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
-                    # Handle streaming response from OpenRouter
-                    async for chunk in response:
-                        await websocket.send_text(chunk)
-                    # Explicitly close the WebSocket connection after the response is complete
-                    await websocket.close()
-                except Exception as e_openrouter:
-                    logger.error(f"Error with OpenRouter API: {str(e_openrouter)}")
-                    error_msg = f"\nError with OpenRouter API: {str(e_openrouter)}\n\nPlease check that you have set the OPENROUTER_API_KEY environment variable with a valid API key."
-                    await websocket.send_text(error_msg)
-                    # Close the WebSocket connection after sending the error message
-                    await websocket.close()
-            elif request.provider == "openai":
-                try:
-                    # Get the response and handle it properly using the previously created api_kwargs
-                    logger.info("Making Openai API call")
-                    response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
-                    # Handle streaming response from Openai
-                    async for chunk in response:
-                        choices = getattr(chunk, "choices", [])
-                        if len(choices) > 0:
-                            delta = getattr(choices[0], "delta", None)
-                            if delta is not None:
-                                text = getattr(delta, "content", None)
-                                if text is not None:
-                                    await websocket.send_text(text)
-                    # Explicitly close the WebSocket connection after the response is complete
-                    await websocket.close()
-                except Exception as e_openai:
-                    logger.error(f"Error with Openai API: {str(e_openai)}")
-                    error_msg = f"\nError with Openai API: {str(e_openai)}\n\nPlease check that you have set the OPENAI_API_KEY environment variable with a valid API key."
-                    await websocket.send_text(error_msg)
-                    # Close the WebSocket connection after sending the error message
-                    await websocket.close()
-            elif request.provider == "bedrock":
-                try:
-                    logger.info("Making AWS Bedrock API call")
-                    response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
-                    if isinstance(response, str):
-                        await websocket.send_text(response)
-                    else:
-                        await websocket.send_text(str(response))
-                    await websocket.close()
-                except Exception as e_bedrock:
-                    logger.error(f"Error with AWS Bedrock API: {str(e_bedrock)}")
-                    error_msg = (
-                        f"\nError with AWS Bedrock API: {str(e_bedrock)}\n\n"
-                        "Please check that you have set the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY "
-                        "environment variables with valid credentials."
-                    )
-                    await websocket.send_text(error_msg)
-                    await websocket.close()
-            elif request.provider == "azure":
-                try:
-                    # Get the response and handle it properly using the previously created api_kwargs
-                    logger.info("Making Azure AI API call")
-                    response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
-                    # Handle streaming response from Azure AI
-                    async for chunk in response:
-                        choices = getattr(chunk, "choices", [])
-                        if len(choices) > 0:
-                            delta = getattr(choices[0], "delta", None)
-                            if delta is not None:
-                                text = getattr(delta, "content", None)
-                                if text is not None:
-                                    await websocket.send_text(text)
-                    # Explicitly close the WebSocket connection after the response is complete
-                    await websocket.close()
-                except Exception as e_azure:
-                    logger.error(f"Error with Azure AI API: {str(e_azure)}")
-                    error_msg = f"\nError with Azure AI API: {str(e_azure)}\n\nPlease check that you have set the AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, and AZURE_OPENAI_VERSION environment variables with valid values."
-                    await websocket.send_text(error_msg)
-                    # Close the WebSocket connection after sending the error message
-                    await websocket.close()
-            elif request.provider == "dashscope":
-                try:
-                    # Get the response and handle it properly using the previously created api_kwargs
-                    logger.info("Making Dashscope API call")
-                    response = await model.acall(
-                        api_kwargs=api_kwargs, model_type=ModelType.LLM
-                    )
-                    # DashscopeClient.acall with stream=True returns an async
-                    # generator of plain text chunks
-                    async for text in response:
-                        if text:
-                            await websocket.send_text(text)
-                    # Explicitly close the WebSocket connection after the response is complete
-                    await websocket.close()
-                except Exception as e_dashscope:
-                    logger.error(f"Error with Dashscope API: {str(e_dashscope)}")
-                    error_msg = (
-                        f"\nError with Dashscope API: {str(e_dashscope)}\n\n"
-                        "Please check that you have set the DASHSCOPE_API_KEY (and optionally "
-                        "DASHSCOPE_WORKSPACE_ID) environment variables with valid values."
-                    )
-                    await websocket.send_text(error_msg)
-                    # Close the WebSocket connection after sending the error message
-                    await websocket.close()
-            else:
-                # Google Generative AI (default provider)
-                response = model.generate_content(prompt, stream=True)
-                for chunk in response:
-                    if hasattr(chunk, 'text'):
-                        await websocket.send_text(chunk.text)
-                await websocket.close()
 
         except Exception as e_outer:
             logger.error(f"Error in streaming response: {str(e_outer)}")
@@ -732,28 +755,12 @@ This file contains...
 
                     simplified_prompt += "<note>Answering without retrieval augmentation due to input size constraints.</note>\n\n"
                     simplified_prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
+                    with llm_span(
+                        request.provider, model_name, operation="chat.completion.fallback"
+                    ):
+                        if request.provider == "ollama":
+                            simplified_prompt += " /no_think"
 
-                    if request.provider == "ollama":
-                        simplified_prompt += " /no_think"
-
-                        # Create new api_kwargs with the simplified prompt
-                        fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
-                            input=simplified_prompt,
-                            model_kwargs=model_kwargs,
-                            model_type=ModelType.LLM
-                        )
-
-                        # Get the response using the simplified prompt
-                        fallback_response = await model.acall(api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM)
-
-                        # Handle streaming fallback_response from Ollama
-                        async for chunk in fallback_response:
-                            text = getattr(chunk, 'response', None) or getattr(chunk, 'text', None) or str(chunk)
-                            if text and not text.startswith('model=') and not text.startswith('created_at='):
-                                text = text.replace('<think>', '').replace('</think>', '')
-                                await websocket.send_text(text)
-                    elif request.provider == "openrouter":
-                        try:
                             # Create new api_kwargs with the simplified prompt
                             fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
                                 input=simplified_prompt,
@@ -762,137 +769,185 @@ This file contains...
                             )
 
                             # Get the response using the simplified prompt
-                            logger.info("Making fallback OpenRouter API call")
-                            fallback_response = await model.acall(api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM)
-
-                            # Handle streaming fallback_response from OpenRouter
-                            async for chunk in fallback_response:
-                                await websocket.send_text(chunk)
-                        except Exception as e_fallback:
-                            logger.error(f"Error with OpenRouter API fallback: {str(e_fallback)}")
-                            error_msg = f"\nError with OpenRouter API fallback: {str(e_fallback)}\n\nPlease check that you have set the OPENROUTER_API_KEY environment variable with a valid API key."
-                            await websocket.send_text(error_msg)
-                    elif request.provider == "openai":
-                        try:
-                            # Create new api_kwargs with the simplified prompt
-                            fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
-                                input=simplified_prompt,
-                                model_kwargs=model_kwargs,
-                                model_type=ModelType.LLM
-                            )
-
-                            # Get the response using the simplified prompt
-                            logger.info("Making fallback Openai API call")
-                            fallback_response = await model.acall(api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM)
-
-                            # Handle streaming fallback_response from Openai
-                            async for chunk in fallback_response:
-                                text = chunk if isinstance(chunk, str) else getattr(chunk, 'text', str(chunk))
-                                await websocket.send_text(text)
-                        except Exception as e_fallback:
-                            logger.error(f"Error with Openai API fallback: {str(e_fallback)}")
-                            error_msg = f"\nError with Openai API fallback: {str(e_fallback)}\n\nPlease check that you have set the OPENAI_API_KEY environment variable with a valid API key."
-                            await websocket.send_text(error_msg)
-                    elif request.provider == "bedrock":
-                        try:
-                            fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
-                                input=simplified_prompt,
-                                model_kwargs=model_kwargs,
-                                model_type=ModelType.LLM,
-                            )
-
-                            logger.info("Making fallback AWS Bedrock API call")
                             fallback_response = await model.acall(
                                 api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM
                             )
 
-                            if isinstance(fallback_response, str):
-                                await websocket.send_text(fallback_response)
-                            else:
-                                await websocket.send_text(str(fallback_response))
-                        except Exception as e_fallback:
-                            logger.error(
-                                f"Error with AWS Bedrock API fallback: {str(e_fallback)}"
-                            )
-                            error_msg = (
-                                f"\nError with AWS Bedrock API fallback: {str(e_fallback)}\n\n"
-                                "Please check that you have set the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY "
-                                "environment variables with valid credentials."
-                            )
-                            await websocket.send_text(error_msg)
-                    elif request.provider == "azure":
-                        try:
-                            # Create new api_kwargs with the simplified prompt
-                            fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
-                                input=simplified_prompt,
-                                model_kwargs=model_kwargs,
-                                model_type=ModelType.LLM
-                            )
-
-                            # Get the response using the simplified prompt
-                            logger.info("Making fallback Azure AI API call")
-                            fallback_response = await model.acall(api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM)
-
-                            # Handle streaming fallback response from Azure AI
+                            # Handle streaming fallback_response from Ollama
                             async for chunk in fallback_response:
-                                choices = getattr(chunk, "choices", [])
-                                if len(choices) > 0:
-                                    delta = getattr(choices[0], "delta", None)
-                                    if delta is not None:
-                                        text = getattr(delta, "content", None)
-                                        if text is not None:
-                                            await websocket.send_text(text)
-                        except Exception as e_fallback:
-                            logger.error(f"Error with Azure AI API fallback: {str(e_fallback)}")
-                            error_msg = f"\nError with Azure AI API fallback: {str(e_fallback)}\n\nPlease check that you have set the AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, and AZURE_OPENAI_VERSION environment variables with valid values."
-                            await websocket.send_text(error_msg)
-                    elif request.provider == "dashscope":
-                        try:
-                            # Create new api_kwargs with the simplified prompt
-                            fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
-                                input=simplified_prompt,
-                                model_kwargs=model_kwargs,
-                                model_type=ModelType.LLM,
-                            )
-
-                            logger.info("Making fallback Dashscope API call")
-                            fallback_response = await model.acall(
-                                api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM
-                            )
-
-                            # DashscopeClient.acall (stream=True) returns an async
-                            # generator of text chunks
-                            async for text in fallback_response:
-                                if text:
+                                text = (
+                                    getattr(chunk, 'response', None)
+                                    or getattr(chunk, 'text', None)
+                                    or str(chunk)
+                                )
+                                if text and not text.startswith('model=') and not text.startswith('created_at='):
+                                    text = text.replace('<think>', '').replace('</think>', '')
                                     await websocket.send_text(text)
-                        except Exception as e_fallback:
-                            logger.error(
-                                f"Error with Dashscope API fallback: {str(e_fallback)}"
-                            )
-                            error_msg = (
-                                f"\nError with Dashscope API fallback: {str(e_fallback)}\n\n"
-                                "Please check that you have set the DASHSCOPE_API_KEY (and optionally "
-                                "DASHSCOPE_WORKSPACE_ID) environment variables with valid values."
-                            )
-                            await websocket.send_text(error_msg)
-                    else:
-                        # Google Generative AI fallback (default provider)
-                        model_config = get_model_config(request.provider, request.model)
-                        fallback_model = genai.GenerativeModel(
-                            model_name=model_config["model_kwargs"]["model"],
-                            generation_config={
-                                "temperature": model_config["model_kwargs"].get("temperature", 0.7),
-                                "top_p": model_config["model_kwargs"].get("top_p", 0.8),
-                                "top_k": model_config["model_kwargs"].get("top_k", 40),
-                            },
-                        )
+                        elif request.provider == "openrouter":
+                            try:
+                                # Create new api_kwargs with the simplified prompt
+                                fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
+                                    input=simplified_prompt,
+                                    model_kwargs=model_kwargs,
+                                    model_type=ModelType.LLM
+                                )
 
-                        fallback_response = fallback_model.generate_content(
-                            simplified_prompt, stream=True
-                        )
-                        for chunk in fallback_response:
-                            if hasattr(chunk, "text"):
-                                await websocket.send_text(chunk.text)
+                                # Get the response using the simplified prompt
+                                logger.info("Making fallback OpenRouter API call")
+                                fallback_response = await model.acall(
+                                    api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM
+                                )
+
+                                # Handle streaming fallback_response from OpenRouter
+                                async for chunk in fallback_response:
+                                    await websocket.send_text(chunk)
+                            except Exception as e_fallback:
+                                logger.error(
+                                    f"Error with OpenRouter API fallback: {str(e_fallback)}"
+                                )
+                                error_msg = (
+                                    f"\nError with OpenRouter API fallback: {str(e_fallback)}\n\nPlease check that "
+                                    "you have set the OPENROUTER_API_KEY environment variable with a valid API key."
+                                )
+                                await websocket.send_text(error_msg)
+                        elif request.provider == "openai":
+                            try:
+                                # Create new api_kwargs with the simplified prompt
+                                fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
+                                    input=simplified_prompt,
+                                    model_kwargs=model_kwargs,
+                                    model_type=ModelType.LLM
+                                )
+
+                                # Get the response using the simplified prompt
+                                logger.info("Making fallback Openai API call")
+                                fallback_response = await model.acall(
+                                    api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM
+                                )
+
+                                # Handle streaming fallback_response from Openai
+                                async for chunk in fallback_response:
+                                    text = (
+                                        chunk if isinstance(chunk, str) else getattr(chunk, 'text', str(chunk))
+                                    )
+                                    await websocket.send_text(text)
+                            except Exception as e_fallback:
+                                logger.error(f"Error with Openai API fallback: {str(e_fallback)}")
+                                error_msg = (
+                                    f"\nError with Openai API fallback: {str(e_fallback)}\n\nPlease check that you "
+                                    "have set the OPENAI_API_KEY environment variable with a valid API key."
+                                )
+                                await websocket.send_text(error_msg)
+                        elif request.provider == "bedrock":
+                            try:
+                                fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
+                                    input=simplified_prompt,
+                                    model_kwargs=model_kwargs,
+                                    model_type=ModelType.LLM,
+                                )
+
+                                logger.info("Making fallback AWS Bedrock API call")
+                                fallback_response = await model.acall(
+                                    api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM
+                                )
+
+                                if isinstance(fallback_response, str):
+                                    await websocket.send_text(fallback_response)
+                                else:
+                                    await websocket.send_text(str(fallback_response))
+                            except Exception as e_fallback:
+                                logger.error(
+                                    f"Error with AWS Bedrock API fallback: {str(e_fallback)}"
+                                )
+                                error_msg = (
+                                    f"\nError with AWS Bedrock API fallback: {str(e_fallback)}\n\nPlease check that "
+                                    "you have set the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment "
+                                    "variables with valid credentials."
+                                )
+                                await websocket.send_text(error_msg)
+                        elif request.provider == "azure":
+                            try:
+                                # Create new api_kwargs with the simplified prompt
+                                fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
+                                    input=simplified_prompt,
+                                    model_kwargs=model_kwargs,
+                                    model_type=ModelType.LLM
+                                )
+
+                                # Get the response using the simplified prompt
+                                logger.info("Making fallback Azure AI API call")
+                                fallback_response = await model.acall(
+                                    api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM
+                                )
+
+                                # Handle streaming fallback response from Azure AI
+                                async for chunk in fallback_response:
+                                    choices = getattr(chunk, "choices", [])
+                                    if len(choices) > 0:
+                                        delta = getattr(choices[0], "delta", None)
+                                        if delta is not None:
+                                            text = getattr(delta, "content", None)
+                                            if text is not None:
+                                                await websocket.send_text(text)
+                            except Exception as e_fallback:
+                                logger.error(
+                                    f"Error with Azure AI API fallback: {str(e_fallback)}"
+                                )
+                                error_msg = (
+                                    f"\nError with Azure AI API fallback: {str(e_fallback)}\n\nPlease check that you "
+                                    "have set the AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, and "
+                                    "AZURE_OPENAI_VERSION environment variables with valid values."
+                                )
+                                await websocket.send_text(error_msg)
+                        elif request.provider == "dashscope":
+                            try:
+                                # Create new api_kwargs with the simplified prompt
+                                fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
+                                    input=simplified_prompt,
+                                    model_kwargs=model_kwargs,
+                                    model_type=ModelType.LLM,
+                                )
+
+                                logger.info("Making fallback Dashscope API call")
+                                fallback_response = await model.acall(
+                                    api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM
+                                )
+
+                                # DashscopeClient.acall (stream=True) returns an async
+                                # generator of text chunks
+                                async for text in fallback_response:
+                                    if text:
+                                        await websocket.send_text(text)
+                            except Exception as e_fallback:
+                                logger.error(
+                                    f"Error with Dashscope API fallback: {str(e_fallback)}"
+                                )
+                                error_msg = (
+                                    f"\nError with Dashscope API fallback: {str(e_fallback)}\n\nPlease check that you "
+                                    "have set the DASHSCOPE_API_KEY (and optionally DASHSCOPE_WORKSPACE_ID) "
+                                    "environment variables with valid values."
+                                )
+                                await websocket.send_text(error_msg)
+                        else:
+                            # Google Generative AI fallback (default provider)
+                            model_config = get_model_config(request.provider, request.model)
+                            fallback_model = genai.GenerativeModel(
+                                model_name=model_config["model_kwargs"]["model"],
+                                generation_config={
+                                    "temperature": model_config["model_kwargs"].get("temperature", 0.7),
+                                    "top_p": model_config["model_kwargs"].get("top_p", 0.8),
+                                    "top_k": model_config["model_kwargs"].get("top_k", 40),
+                                },
+                            )
+
+                            fallback_response = fallback_model.generate_content(
+                                simplified_prompt, stream=True
+                            )
+                            for chunk in fallback_response:
+                                if hasattr(chunk, "text"):
+                                    await websocket.send_text(chunk.text)
+
+
                 except Exception as e2:
                     logger.error(f"Error in fallback streaming response: {str(e2)}")
                     await websocket.send_text(f"\nI apologize, but your request is too large for me to process. Please try a shorter query or break it into smaller parts.")
