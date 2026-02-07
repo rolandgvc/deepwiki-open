@@ -366,6 +366,7 @@ IMPORTANT:You MUST respond in {language_name} language.
 <guidelines>
 - Answer the user's question directly without ANY preamble or filler phrases
 - DO NOT include any rationale, explanation, or extra comments.
+- If the provided context or file content does not contain the answer, say you don't know and ask for the relevant file path or additional details.
 - Strictly base answers ONLY on existing code or documents
 - DO NOT speculate or invent citations.
 - DO NOT start with preambles like "Okay, here's a breakdown" or "Here's an explanation"
@@ -433,7 +434,7 @@ This file contains...
         else:
             # Add a note that we're skipping RAG due to size constraints or because it's the isolated API
             logger.info("No context available from RAG")
-            prompt += "<note>Answering without retrieval augmentation.</note>\n\n"
+            prompt += "<note>No retrieval context is available. If the answer is not in the provided file content, say you don't know and ask for a relevant file path.</note>\n\n"
 
         prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
 
@@ -730,7 +731,7 @@ This file contains...
                     if request.filePath and file_content:
                         simplified_prompt += f"<currentFileContent path=\"{request.filePath}\">\n{file_content}\n</currentFileContent>\n\n"
 
-                    simplified_prompt += "<note>Answering without retrieval augmentation due to input size constraints.</note>\n\n"
+                    simplified_prompt += "<note>No retrieval context is available due to input size constraints. If the answer is not in the provided file content, say you don't know and ask for a relevant file path.</note>\n\n"
                     simplified_prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
 
                     if request.provider == "ollama":
