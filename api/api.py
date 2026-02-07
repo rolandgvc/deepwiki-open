@@ -281,24 +281,37 @@ async def get_local_repo_structure(path: str = Query(None, description="Path to 
             content={"error": "No path provided. Please provide a 'path' query parameter."}
         )
 
-    if not os.path.isdir(path):
+    # Restrict to the default repository storage directory to prevent arbitrary
+    # filesystem traversal.  The allowed base can be overridden via the
+    # DEEPWIKI_ALLOWED_LOCAL_BASE environment variable.
+    allowed_base = os.path.realpath(
+        os.environ.get("DEEPWIKI_ALLOWED_LOCAL_BASE", get_adalflow_default_root_path())
+    )
+    real_path = os.path.realpath(path)
+    if not real_path.startswith(allowed_base + os.sep) and real_path != allowed_base:
+        return JSONResponse(
+            status_code=403,
+            content={"error": f"Access denied: path must be within {allowed_base}"}
+        )
+
+    if not os.path.isdir(real_path):
         return JSONResponse(
             status_code=404,
             content={"error": f"Directory not found: {path}"}
         )
 
     try:
-        logger.info(f"Processing local repository at: {path}")
+        logger.info(f"Processing local repository at: {real_path}")
         file_tree_lines = []
         readme_content = ""
 
-        for root, dirs, files in os.walk(path):
+        for root, dirs, files in os.walk(real_path):
             # Exclude hidden dirs/files and virtual envs
             dirs[:] = [d for d in dirs if not d.startswith('.') and d != '__pycache__' and d != 'node_modules' and d != '.venv']
             for file in files:
                 if file.startswith('.') or file == '__init__.py' or file == '.DS_Store':
                     continue
-                rel_dir = os.path.relpath(root, path)
+                rel_dir = os.path.relpath(root, real_path)
                 rel_file = os.path.join(rel_dir, file) if rel_dir != '.' else file
                 file_tree_lines.append(rel_file)
                 # Find README.md (case-insensitive)
