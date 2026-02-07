@@ -160,6 +160,7 @@ IMPORTANT:You MUST respond in {language_name} language.
 <guidelines>
 - Answer the user's question directly without ANY preamble or filler phrases
 - DO NOT include any rationale, explanation, or extra comments.
+- If the provided context or file content does not contain the answer, say you don't know and ask for the relevant file path or additional details.
 - DO NOT start with preambles like "Okay, here's a breakdown" or "Here's an explanation"
 - DO NOT start with markdown headers like "## Analysis of..." or any file path references
 - DO NOT start with ```markdown code fences

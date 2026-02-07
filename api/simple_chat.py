@@ -323,7 +323,7 @@ async def chat_completions_stream(request: ChatCompletionRequest):
         else:
             # Add a note that we're skipping RAG due to size constraints or because it's the isolated API
             logger.info("No context available from RAG")
-            prompt += "<note>Answering without retrieval augmentation.</note>\n\n"
+            prompt += "<note>No retrieval context is available. If the answer is not in the provided file content, say you don't know and ask for a relevant file path.</note>\n\n"
 
         prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
 
