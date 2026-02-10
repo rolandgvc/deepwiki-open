@@ -3,6 +3,10 @@ import os
 from typing import List, Optional
 from urllib.parse import unquote
 
+from opentelemetry import trace
+
+from api.observability import TRACER, apply_request_metadata
+
 import google.generativeai as genai
 from adalflow.components.model_client.ollama_client import OllamaClient
 from adalflow.core.types import ModelType
@@ -25,8 +29,6 @@ from api.prompts import (
     DEEP_RESEARCH_INTERMEDIATE_ITERATION_PROMPT,
     SIMPLE_CHAT_SYSTEM_PROMPT
 )
-
-# Configure logging
 from api.logging_config import setup_logging
 
 setup_logging()
@@ -69,14 +71,25 @@ class ChatCompletionRequest(BaseModel):
 
     language: Optional[str] = Field("en", description="Language for content generation (e.g., 'en', 'ja', 'zh', 'es', 'kr', 'vi')")
     excluded_dirs: Optional[str] = Field(None, description="Comma-separated list of directories to exclude from processing")
+
     excluded_files: Optional[str] = Field(None, description="Comma-separated list of file patterns to exclude from processing")
     included_dirs: Optional[str] = Field(None, description="Comma-separated list of directories to include exclusively")
     included_files: Optional[str] = Field(None, description="Comma-separated list of file patterns to include exclusively")
+
 
 @app.post("/chat/completions/stream")
 async def chat_completions_stream(request: ChatCompletionRequest):
     """Stream a chat completion response directly using Google Generative AI"""
     try:
+        root_span = TRACER.start_span("chat.completions")
+        span_context = trace.set_span_in_context(root_span)
+
+        def end_root_span() -> None:
+            if root_span.is_recording():
+                root_span.end()
+
+        apply_request_metadata(root_span, request)
+
         # Check if request contains very large input
         input_too_large = False
         if request.messages and len(request.messages) > 0:
@@ -111,8 +124,20 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                 included_files = [unquote(file_pattern) for file_pattern in request.included_files.split('\n') if file_pattern.strip()]
                 logger.info(f"Using custom included files: {included_files}")
 
-            request_rag.prepare_retriever(request.repo_url, request.type, request.token, excluded_dirs, excluded_files, included_dirs, included_files)
-            logger.info(f"Retriever prepared for {request.repo_url}")
+            with TRACER.start_as_current_span(
+                "step.prepare_retriever", context=span_context
+            ) as step_span:
+                apply_request_metadata(step_span, request)
+                request_rag.prepare_retriever(
+                    request.repo_url,
+                    request.type,
+                    request.token,
+                    excluded_dirs,
+                    excluded_files,
+                    included_dirs,
+                    included_files,
+                )
+                logger.info(f"Retriever prepared for {request.repo_url}")
         except ValueError as e:
             if "No valid documents with embeddings found" in str(e):
                 logger.error(f"No valid embeddings found: {str(e)}")
@@ -200,7 +225,13 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                 # Try to perform RAG retrieval
                 try:
                     # This will use the actual RAG implementation
-                    retrieved_documents = request_rag(rag_query, language=request.language)
+                    with TRACER.start_as_current_span(
+                        "step.retrieve_context", context=span_context
+                    ) as step_span:
+                        apply_request_metadata(step_span, request)
+                        retrieved_documents = request_rag(
+                            rag_query, language=request.language
+                        )
 
                     if retrieved_documents and retrieved_documents[0].documents:
                         # Format context for the prompt in a more structured way
@@ -296,7 +327,6 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                 logger.info(f"Successfully retrieved content for file: {request.filePath}")
             except Exception as e:
                 logger.error(f"Error retrieving file content: {str(e)}")
-                # Continue without file content if there's an error
 
         # Format conversation history
         conversation_history = ""
@@ -328,6 +358,10 @@ async def chat_completions_stream(request: ChatCompletionRequest):
         prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
 
         model_config = get_model_config(request.provider, request.model)["model_kwargs"]
+        model_name = request.model or model_config.get("model")
+        if model_name:
+            root_span.set_attribute("gen_ai.request.model", model_name)
+
 
         if request.provider == "ollama":
             prompt += " /no_think"
@@ -462,6 +496,10 @@ async def chat_completions_stream(request: ChatCompletionRequest):
 
         # Create a streaming response
         async def response_stream():
+            response_span = TRACER.start_span(
+                "step.generate_response", context=span_context
+            )
+            apply_request_metadata(response_span, request, model_name=model_name)
             try:
                 if request.provider == "ollama":
                     # Get the response and handle it properly using the previously created api_kwargs
@@ -734,13 +772,18 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                 else:
                     # For other errors, return the error message
                     yield f"\nError: {error_message}"
+            finally:
+                response_span.end()
+                end_root_span()
 
         # Return streaming response
         return StreamingResponse(response_stream(), media_type="text/event-stream")
 
     except HTTPException:
+        end_root_span()
         raise
     except Exception as e_handler:
+        end_root_span()
         error_msg = f"Error in streaming chat completion: {str(e_handler)}"
         logger.error(error_msg)
         raise HTTPException(status_code=500, detail=error_msg)

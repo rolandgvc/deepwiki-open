@@ -3,6 +3,10 @@ import os
 from typing import List, Optional, Dict, Any
 from urllib.parse import unquote
 
+from opentelemetry import trace
+
+from api.observability import TRACER, apply_request_metadata
+
 import google.generativeai as genai
 from adalflow.components.model_client.ollama_client import OllamaClient
 from adalflow.core.types import ModelType
@@ -66,11 +70,24 @@ async def handle_websocket_chat(websocket: WebSocket):
     This replaces the HTTP streaming endpoint with a WebSocket connection.
     """
     await websocket.accept()
+    root_span = None
+
+    def end_root_span() -> None:
+        if root_span and root_span.is_recording():
+            root_span.end()
+
 
     try:
+
         # Receive and parse the request data
         request_data = await websocket.receive_json()
         request = ChatCompletionRequest(**request_data)
+
+        root_span = TRACER.start_span("chat.websocket")
+        span_context = trace.set_span_in_context(root_span)
+
+
+        apply_request_metadata(root_span, request)
 
         # Check if request contains very large input
         input_too_large = False
@@ -106,8 +123,20 @@ async def handle_websocket_chat(websocket: WebSocket):
                 included_files = [unquote(file_pattern) for file_pattern in request.included_files.split('\n') if file_pattern.strip()]
                 logger.info(f"Using custom included files: {included_files}")
 
-            request_rag.prepare_retriever(request.repo_url, request.type, request.token, excluded_dirs, excluded_files, included_dirs, included_files)
-            logger.info(f"Retriever prepared for {request.repo_url}")
+            with TRACER.start_as_current_span(
+                "step.prepare_retriever", context=span_context
+            ) as step_span:
+                apply_request_metadata(step_span, request)
+                request_rag.prepare_retriever(
+                    request.repo_url,
+                    request.type,
+                    request.token,
+                    excluded_dirs,
+                    excluded_files,
+                    included_dirs,
+                    included_files,
+                )
+                logger.info(f"Retriever prepared for {request.repo_url}")
         except ValueError as e:
             if "No valid documents with embeddings found" in str(e):
                 logger.error(f"No valid embeddings found: {str(e)}")
@@ -205,7 +234,13 @@ async def handle_websocket_chat(websocket: WebSocket):
                 # Try to perform RAG retrieval
                 try:
                     # This will use the actual RAG implementation
-                    retrieved_documents = request_rag(rag_query, language=request.language)
+                    with TRACER.start_as_current_span(
+                        "step.retrieve_context", context=span_context
+                    ) as step_span:
+                        apply_request_metadata(step_span, request)
+                        retrieved_documents = request_rag(
+                            rag_query, language=request.language
+                        )
 
                     if retrieved_documents and retrieved_documents[0].documents:
                         # Format context for the prompt in a more structured way
@@ -438,6 +473,10 @@ This file contains...
         prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
 
         model_config = get_model_config(request.provider, request.model)["model_kwargs"]
+        model_name = request.model or model_config.get("model")
+        if model_name:
+            root_span.set_attribute("gen_ai.request.model", model_name)
+
 
         if request.provider == "ollama":
             prompt += " /no_think"
@@ -572,6 +611,10 @@ This file contains...
             )
 
         # Process the response based on the provider
+        response_span = TRACER.start_span(
+            "step.generate_response", context=span_context
+        )
+        apply_request_metadata(response_span, request, model_name=model_name)
         try:
             if request.provider == "ollama":
                 # Get the response and handle it properly using the previously created api_kwargs
@@ -903,6 +946,9 @@ This file contains...
                 await websocket.send_text(f"\nError: {error_message}")
                 # Close the WebSocket connection after sending the error message
                 await websocket.close()
+        finally:
+            response_span.end()
+            end_root_span()
 
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected")
@@ -913,3 +959,5 @@ This file contains...
             await websocket.close()
         except:
             pass
+    finally:
+        end_root_span()
