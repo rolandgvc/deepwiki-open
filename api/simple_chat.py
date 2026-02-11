@@ -6,7 +6,7 @@ from urllib.parse import unquote
 import google.generativeai as genai
 from adalflow.components.model_client.ollama_client import OllamaClient
 from adalflow.core.types import ModelType
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -25,6 +25,9 @@ from api.prompts import (
     DEEP_RESEARCH_INTERMEDIATE_ITERATION_PROMPT,
     SIMPLE_CHAT_SYSTEM_PROMPT
 )
+
+from api.observability import introspection_context, set_span_attributes, tracer
+
 
 # Configure logging
 from api.logging_config import setup_logging
@@ -74,8 +77,10 @@ class ChatCompletionRequest(BaseModel):
     included_files: Optional[str] = Field(None, description="Comma-separated list of file patterns to include exclusively")
 
 @app.post("/chat/completions/stream")
-async def chat_completions_stream(request: ChatCompletionRequest):
+async def chat_completions_stream(request: ChatCompletionRequest, http_request: Request):
     """Stream a chat completion response directly using Google Generative AI"""
+    request_headers = http_request.headers
+
     try:
         # Check if request contains very large input
         input_too_large = False
@@ -111,7 +116,17 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                 included_files = [unquote(file_pattern) for file_pattern in request.included_files.split('\n') if file_pattern.strip()]
                 logger.info(f"Using custom included files: {included_files}")
 
-            request_rag.prepare_retriever(request.repo_url, request.type, request.token, excluded_dirs, excluded_files, included_dirs, included_files)
+            with introspection_context(request_headers):
+                with tracer.start_as_current_span("step.prepare_retriever"):
+                    request_rag.prepare_retriever(
+                        request.repo_url,
+                        request.type,
+                        request.token,
+                        excluded_dirs,
+                        excluded_files,
+                        included_dirs,
+                        included_files,
+                    )
             logger.info(f"Retriever prepared for {request.repo_url}")
         except ValueError as e:
             if "No valid documents with embeddings found" in str(e):
@@ -200,7 +215,11 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                 # Try to perform RAG retrieval
                 try:
                     # This will use the actual RAG implementation
-                    retrieved_documents = request_rag(rag_query, language=request.language)
+                    with introspection_context(request_headers):
+                        with tracer.start_as_current_span("step.retrieve"):
+                            retrieved_documents = request_rag(
+                                rag_query, language=request.language
+                            )
 
                     if retrieved_documents and retrieved_documents[0].documents:
                         # Format context for the prompt in a more structured way
@@ -309,7 +328,6 @@ async def chat_completions_stream(request: ChatCompletionRequest):
 
         if conversation_history:
             prompt += f"<conversation_history>\n{conversation_history}</conversation_history>\n\n"
-
         # Check if filePath is provided and fetch file content if it exists
         if file_content:
             # Add file content to the prompt after conversation history
@@ -328,6 +346,7 @@ async def chat_completions_stream(request: ChatCompletionRequest):
         prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
 
         model_config = get_model_config(request.provider, request.model)["model_kwargs"]
+        model_name = request.model or model_config.get("model")
 
         if request.provider == "ollama":
             prompt += " /no_think"
@@ -465,7 +484,12 @@ async def chat_completions_stream(request: ChatCompletionRequest):
             try:
                 if request.provider == "ollama":
                     # Get the response and handle it properly using the previously created api_kwargs
-                    response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                    with introspection_context(request_headers):
+                        with tracer.start_as_current_span("step.generate") as span:
+                            set_span_attributes(span, request.provider, model_name)
+                            response = await model.acall(
+                                api_kwargs=api_kwargs, model_type=ModelType.LLM
+                            )
                     # Handle streaming response from Ollama
                     async for chunk in response:
                         text = getattr(chunk, 'response', None) or getattr(chunk, 'text', None) or str(chunk)
@@ -476,7 +500,12 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                     try:
                         # Get the response and handle it properly using the previously created api_kwargs
                         logger.info("Making OpenRouter API call")
-                        response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                        with introspection_context(request_headers):
+                            with tracer.start_as_current_span("step.generate") as span:
+                                set_span_attributes(span, request.provider, model_name)
+                                response = await model.acall(
+                                    api_kwargs=api_kwargs, model_type=ModelType.LLM
+                                )
                         # Handle streaming response from OpenRouter
                         async for chunk in response:
                             yield chunk
@@ -487,7 +516,12 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                     try:
                         # Get the response and handle it properly using the previously created api_kwargs
                         logger.info("Making Openai API call")
-                        response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                        with introspection_context(request_headers):
+                            with tracer.start_as_current_span("step.generate") as span:
+                                set_span_attributes(span, request.provider, model_name)
+                                response = await model.acall(
+                                    api_kwargs=api_kwargs, model_type=ModelType.LLM
+                                )
                         # Handle streaming response from Openai
                         async for chunk in response:
                            choices = getattr(chunk, "choices", [])
@@ -504,7 +538,12 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                     try:
                         # Get the response and handle it properly using the previously created api_kwargs
                         logger.info("Making AWS Bedrock API call")
-                        response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                        with introspection_context(request_headers):
+                            with tracer.start_as_current_span("step.generate") as span:
+                                set_span_attributes(span, request.provider, model_name)
+                                response = await model.acall(
+                                    api_kwargs=api_kwargs, model_type=ModelType.LLM
+                                )
                         # Handle response from Bedrock (not streaming yet)
                         if isinstance(response, str):
                             yield response
@@ -518,7 +557,12 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                     try:
                         # Get the response and handle it properly using the previously created api_kwargs
                         logger.info("Making Azure AI API call")
-                        response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                        with introspection_context(request_headers):
+                            with tracer.start_as_current_span("step.generate") as span:
+                                set_span_attributes(span, request.provider, model_name)
+                                response = await model.acall(
+                                    api_kwargs=api_kwargs, model_type=ModelType.LLM
+                                )
                         # Handle streaming response from Azure AI
                         async for chunk in response:
                             choices = getattr(chunk, "choices", [])
@@ -534,9 +578,12 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                 elif request.provider == "dashscope":
                     try:
                         logger.info("Making Dashscope API call")
-                        response = await model.acall(
-                            api_kwargs=api_kwargs, model_type=ModelType.LLM
-                        )
+                        with introspection_context(request_headers):
+                            with tracer.start_as_current_span("step.generate") as span:
+                                set_span_attributes(span, request.provider, model_name)
+                                response = await model.acall(
+                                    api_kwargs=api_kwargs, model_type=ModelType.LLM
+                                )
                         # DashscopeClient.acall with stream=True returns an async
                         # generator of text chunks
                         async for text in response:
@@ -551,7 +598,10 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                         )
                 else:
                     # Google Generative AI (default provider)
-                    response = model.generate_content(prompt, stream=True)
+                    with introspection_context(request_headers):
+                        with tracer.start_as_current_span("step.generate") as span:
+                            set_span_attributes(span, request.provider, model_name)
+                            response = model.generate_content(prompt, stream=True)
                     for chunk in response:
                         if hasattr(chunk, "text"):
                             yield chunk.text
