@@ -25,6 +25,9 @@ from api.azureai_client import AzureAIClient
 from api.dashscope_client import DashscopeClient
 from api.rag import RAG
 
+
+from api.observability import introspection_context, set_span_attributes, tracer
+
 # Configure logging
 from api.logging_config import setup_logging
 
@@ -66,6 +69,7 @@ async def handle_websocket_chat(websocket: WebSocket):
     This replaces the HTTP streaming endpoint with a WebSocket connection.
     """
     await websocket.accept()
+    request_headers = websocket.headers
 
     try:
         # Receive and parse the request data
@@ -106,7 +110,17 @@ async def handle_websocket_chat(websocket: WebSocket):
                 included_files = [unquote(file_pattern) for file_pattern in request.included_files.split('\n') if file_pattern.strip()]
                 logger.info(f"Using custom included files: {included_files}")
 
-            request_rag.prepare_retriever(request.repo_url, request.type, request.token, excluded_dirs, excluded_files, included_dirs, included_files)
+            with introspection_context(request_headers):
+                with tracer.start_as_current_span("step.prepare_retriever"):
+                    request_rag.prepare_retriever(
+                        request.repo_url,
+                        request.type,
+                        request.token,
+                        excluded_dirs,
+                        excluded_files,
+                        included_dirs,
+                        included_files,
+                    )
             logger.info(f"Retriever prepared for {request.repo_url}")
         except ValueError as e:
             if "No valid documents with embeddings found" in str(e):
@@ -205,7 +219,11 @@ async def handle_websocket_chat(websocket: WebSocket):
                 # Try to perform RAG retrieval
                 try:
                     # This will use the actual RAG implementation
-                    retrieved_documents = request_rag(rag_query, language=request.language)
+                    with introspection_context(request_headers):
+                        with tracer.start_as_current_span("step.retrieve"):
+                            retrieved_documents = request_rag(
+                                rag_query, language=request.language
+                            )
 
                     if retrieved_documents and retrieved_documents[0].documents:
                         # Format context for the prompt in a more structured way
@@ -438,6 +456,8 @@ This file contains...
         prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
 
         model_config = get_model_config(request.provider, request.model)["model_kwargs"]
+        model_name = request.model or model_config.get("model")
+
 
         if request.provider == "ollama":
             prompt += " /no_think"
@@ -575,7 +595,12 @@ This file contains...
         try:
             if request.provider == "ollama":
                 # Get the response and handle it properly using the previously created api_kwargs
-                response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                with introspection_context(request_headers):
+                    with tracer.start_as_current_span("step.generate") as span:
+                        set_span_attributes(span, request.provider, model_name)
+                        response = await model.acall(
+                            api_kwargs=api_kwargs, model_type=ModelType.LLM
+                        )
                 # Handle streaming response from Ollama
                 async for chunk in response:
                     text = None
@@ -606,7 +631,12 @@ This file contains...
                 try:
                     # Get the response and handle it properly using the previously created api_kwargs
                     logger.info("Making OpenRouter API call")
-                    response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                    with introspection_context(request_headers):
+                        with tracer.start_as_current_span("step.generate") as span:
+                            set_span_attributes(span, request.provider, model_name)
+                            response = await model.acall(
+                                api_kwargs=api_kwargs, model_type=ModelType.LLM
+                            )
                     # Handle streaming response from OpenRouter
                     async for chunk in response:
                         await websocket.send_text(chunk)
@@ -622,7 +652,12 @@ This file contains...
                 try:
                     # Get the response and handle it properly using the previously created api_kwargs
                     logger.info("Making Openai API call")
-                    response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                    with introspection_context(request_headers):
+                        with tracer.start_as_current_span("step.generate") as span:
+                            set_span_attributes(span, request.provider, model_name)
+                            response = await model.acall(
+                                api_kwargs=api_kwargs, model_type=ModelType.LLM
+                            )
                     # Handle streaming response from Openai
                     async for chunk in response:
                         choices = getattr(chunk, "choices", [])
@@ -643,7 +678,12 @@ This file contains...
             elif request.provider == "bedrock":
                 try:
                     logger.info("Making AWS Bedrock API call")
-                    response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                    with introspection_context(request_headers):
+                        with tracer.start_as_current_span("step.generate") as span:
+                            set_span_attributes(span, request.provider, model_name)
+                            response = await model.acall(
+                                api_kwargs=api_kwargs, model_type=ModelType.LLM
+                            )
                     if isinstance(response, str):
                         await websocket.send_text(response)
                     else:
@@ -662,7 +702,12 @@ This file contains...
                 try:
                     # Get the response and handle it properly using the previously created api_kwargs
                     logger.info("Making Azure AI API call")
-                    response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+                    with introspection_context(request_headers):
+                        with tracer.start_as_current_span("step.generate") as span:
+                            set_span_attributes(span, request.provider, model_name)
+                            response = await model.acall(
+                                api_kwargs=api_kwargs, model_type=ModelType.LLM
+                            )
                     # Handle streaming response from Azure AI
                     async for chunk in response:
                         choices = getattr(chunk, "choices", [])
@@ -684,9 +729,12 @@ This file contains...
                 try:
                     # Get the response and handle it properly using the previously created api_kwargs
                     logger.info("Making Dashscope API call")
-                    response = await model.acall(
-                        api_kwargs=api_kwargs, model_type=ModelType.LLM
-                    )
+                    with introspection_context(request_headers):
+                        with tracer.start_as_current_span("step.generate") as span:
+                            set_span_attributes(span, request.provider, model_name)
+                            response = await model.acall(
+                                api_kwargs=api_kwargs, model_type=ModelType.LLM
+                            )
                     # DashscopeClient.acall with stream=True returns an async
                     # generator of plain text chunks
                     async for text in response:
@@ -706,7 +754,10 @@ This file contains...
                     await websocket.close()
             else:
                 # Google Generative AI (default provider)
-                response = model.generate_content(prompt, stream=True)
+                with introspection_context(request_headers):
+                    with tracer.start_as_current_span("step.generate") as span:
+                        set_span_attributes(span, request.provider, model_name)
+                        response = model.generate_content(prompt, stream=True)
                 for chunk in response:
                     if hasattr(chunk, 'text'):
                         await websocket.send_text(chunk.text)

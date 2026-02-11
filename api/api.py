@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field
 import google.generativeai as genai
 import asyncio
 
+from api.observability import shutdown_observability
+
 # Configure logging
 from api.logging_config import setup_logging
 
@@ -22,6 +24,9 @@ app = FastAPI(
     title="Streaming API",
     description="API for streaming chat completions"
 )
+
+app.add_event_handler("shutdown", shutdown_observability)
+
 
 # Configure CORS
 app.add_middleware(
