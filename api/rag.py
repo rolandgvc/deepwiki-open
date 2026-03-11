@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import adalflow as adal
 
+from api.introspection import get_tracer
 from api.tools.embedder import get_embedder
 from api.prompts import RAG_SYSTEM_PROMPT as system_prompt, RAG_TEMPLATE
 
@@ -44,6 +45,7 @@ from api.data_pipeline import DatabaseManager
 
 # Configure logging
 logger = logging.getLogger(__name__)
+tracer = get_tracer(__name__)
 
 # Maximum token limit for embedding models
 MAX_INPUT_TOKENS = 7500  # Safe threshold below 8192 token limit
@@ -357,61 +359,67 @@ IMPORTANT FORMATTING RULES:
             included_dirs: Optional list of directories to include exclusively
             included_files: Optional list of file patterns to include exclusively
         """
-        self.initialize_db_manager()
-        self.repo_url_or_path = repo_url_or_path
-        self.transformed_docs = self.db_manager.prepare_database(
-            repo_url_or_path,
-            type,
-            access_token,
-            embedder_type=self.embedder_type,
-            excluded_dirs=excluded_dirs,
-            excluded_files=excluded_files,
-            included_dirs=included_dirs,
-            included_files=included_files
-        )
-        logger.info(f"Loaded {len(self.transformed_docs)} documents for retrieval")
+        with tracer.start_as_current_span("step.prepare_retriever") as span:
+            span.set_attribute("deepwiki.repo_url", repo_url_or_path)
+            span.set_attribute("deepwiki.repo_type", type)
+            span.set_attribute("deepwiki.embedder_type", self.embedder_type)
 
-        # Validate and filter embeddings to ensure consistent sizes
-        self.transformed_docs = self._validate_and_filter_embeddings(self.transformed_docs)
-
-        if not self.transformed_docs:
-            raise ValueError("No valid documents with embeddings found. Cannot create retriever.")
-
-        logger.info(f"Using {len(self.transformed_docs)} documents with valid embeddings for retrieval")
-
-        try:
-            # Use the appropriate embedder for retrieval
-            retrieve_embedder = self.query_embedder if self.is_ollama_embedder else self.embedder
-            self.retriever = FAISSRetriever(
-                **configs["retriever"],
-                embedder=retrieve_embedder,
-                documents=self.transformed_docs,
-                document_map_func=lambda doc: doc.vector,
+            self.initialize_db_manager()
+            self.repo_url_or_path = repo_url_or_path
+            self.transformed_docs = self.db_manager.prepare_database(
+                repo_url_or_path,
+                type,
+                access_token,
+                embedder_type=self.embedder_type,
+                excluded_dirs=excluded_dirs,
+                excluded_files=excluded_files,
+                included_dirs=included_dirs,
+                included_files=included_files
             )
-            logger.info("FAISS retriever created successfully")
-        except Exception as e:
-            logger.error(f"Error creating FAISS retriever: {str(e)}")
-            # Try to provide more specific error information
-            if "All embeddings should be of the same size" in str(e):
-                logger.error("Embedding size validation failed. This suggests there are still inconsistent embedding sizes.")
-                # Log embedding sizes for debugging
-                sizes = []
-                for i, doc in enumerate(self.transformed_docs[:10]):  # Check first 10 docs
-                    if hasattr(doc, 'vector') and doc.vector is not None:
-                        try:
-                            if isinstance(doc.vector, list):
-                                size = len(doc.vector)
-                            elif hasattr(doc.vector, 'shape'):
-                                size = doc.vector.shape[0] if len(doc.vector.shape) == 1 else doc.vector.shape[-1]
-                            elif hasattr(doc.vector, '__len__'):
-                                size = len(doc.vector)
-                            else:
-                                size = "unknown"
-                            sizes.append(f"doc_{i}: {size}")
-                        except:
-                            sizes.append(f"doc_{i}: error")
-                logger.error(f"Sample embedding sizes: {', '.join(sizes)}")
-            raise
+            logger.info(f"Loaded {len(self.transformed_docs)} documents for retrieval")
+
+            # Validate and filter embeddings to ensure consistent sizes
+            self.transformed_docs = self._validate_and_filter_embeddings(self.transformed_docs)
+
+            if not self.transformed_docs:
+                raise ValueError("No valid documents with embeddings found. Cannot create retriever.")
+
+            span.set_attribute("deepwiki.document_count", len(self.transformed_docs))
+            logger.info(f"Using {len(self.transformed_docs)} documents with valid embeddings for retrieval")
+
+            try:
+                # Use the appropriate embedder for retrieval
+                retrieve_embedder = self.query_embedder if self.is_ollama_embedder else self.embedder
+                self.retriever = FAISSRetriever(
+                    **configs["retriever"],
+                    embedder=retrieve_embedder,
+                    documents=self.transformed_docs,
+                    document_map_func=lambda doc: doc.vector,
+                )
+                logger.info("FAISS retriever created successfully")
+            except Exception as e:
+                logger.error(f"Error creating FAISS retriever: {str(e)}")
+                # Try to provide more specific error information
+                if "All embeddings should be of the same size" in str(e):
+                    logger.error("Embedding size validation failed. This suggests there are still inconsistent embedding sizes.")
+                    # Log embedding sizes for debugging
+                    sizes = []
+                    for i, doc in enumerate(self.transformed_docs[:10]):  # Check first 10 docs
+                        if hasattr(doc, 'vector') and doc.vector is not None:
+                            try:
+                                if isinstance(doc.vector, list):
+                                    size = len(doc.vector)
+                                elif hasattr(doc.vector, 'shape'):
+                                    size = doc.vector.shape[0] if len(doc.vector.shape) == 1 else doc.vector.shape[-1]
+                                elif hasattr(doc.vector, '__len__'):
+                                    size = len(doc.vector)
+                                else:
+                                    size = "unknown"
+                                sizes.append(f"doc_{i}: {size}")
+                            except:
+                                sizes.append(f"doc_{i}: error")
+                    logger.error(f"Sample embedding sizes: {', '.join(sizes)}")
+                raise
 
     def call(self, query: str, language: str = "en") -> Tuple[List]:
         """
@@ -423,23 +431,30 @@ IMPORTANT FORMATTING RULES:
         Returns:
             Tuple of (RAGAnswer, retrieved_documents)
         """
-        try:
-            retrieved_documents = self.retriever(query)
+        with tracer.start_as_current_span("step.retrieve_context") as span:
+            span.set_attribute("deepwiki.language", language)
+            span.set_attribute("deepwiki.query_length", len(query))
+            try:
+                retrieved_documents = self.retriever(query)
 
-            # Fill in the documents
-            retrieved_documents[0].documents = [
-                self.transformed_docs[doc_index]
-                for doc_index in retrieved_documents[0].doc_indices
-            ]
+                # Fill in the documents
+                retrieved_documents[0].documents = [
+                    self.transformed_docs[doc_index]
+                    for doc_index in retrieved_documents[0].doc_indices
+                ]
+                span.set_attribute(
+                    "deepwiki.retrieved_document_count",
+                    len(retrieved_documents[0].documents),
+                )
 
-            return retrieved_documents
+                return retrieved_documents
 
-        except Exception as e:
-            logger.error(f"Error in RAG call: {str(e)}")
+            except Exception as e:
+                logger.error(f"Error in RAG call: {str(e)}")
 
-            # Create error response
-            error_response = RAGAnswer(
-                rationale="Error occurred while processing the query.",
-                answer=f"I apologize, but I encountered an error while processing your question. Please try again or rephrase your question."
-            )
-            return error_response, []
+                # Create error response
+                error_response = RAGAnswer(
+                    rationale="Error occurred while processing the query.",
+                    answer=f"I apologize, but I encountered an error while processing your question. Please try again or rephrase your question."
+                )
+                return error_response, []
