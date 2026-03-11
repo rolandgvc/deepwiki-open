@@ -2,6 +2,9 @@ import logging
 import os
 from typing import List, Optional
 from urllib.parse import unquote
+from uuid import uuid4
+
+from opentelemetry.trace import SpanKind
 
 import google.generativeai as genai
 from adalflow.components.model_client.ollama_client import OllamaClient
@@ -13,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from api.config import get_model_config, configs, OPENROUTER_API_KEY, OPENAI_API_KEY, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
 from api.data_pipeline import count_tokens, get_file_content
+from api.introspection import annotate_llm_span, get_tracer, traced_conversation
 from api.openai_client import OpenAIClient
 from api.openrouter_client import OpenRouterClient
 from api.bedrock_client import BedrockClient
@@ -31,6 +35,7 @@ from api.logging_config import setup_logging
 
 setup_logging()
 logger = logging.getLogger(__name__)
+tracer = get_tracer(__name__)
 
 
 # Initialize FastAPI app
@@ -76,6 +81,8 @@ class ChatCompletionRequest(BaseModel):
 @app.post("/chat/completions/stream")
 async def chat_completions_stream(request: ChatCompletionRequest):
     """Stream a chat completion response directly using Google Generative AI"""
+    conversation_id = str(uuid4())
+
     try:
         # Check if request contains very large input
         input_too_large = False
@@ -90,29 +97,30 @@ async def chat_completions_stream(request: ChatCompletionRequest):
 
         # Create a new RAG instance for this request
         try:
-            request_rag = RAG(provider=request.provider, model=request.model)
+            with traced_conversation(conversation_id):
+                request_rag = RAG(provider=request.provider, model=request.model)
 
-            # Extract custom file filter parameters if provided
-            excluded_dirs = None
-            excluded_files = None
-            included_dirs = None
-            included_files = None
+                # Extract custom file filter parameters if provided
+                excluded_dirs = None
+                excluded_files = None
+                included_dirs = None
+                included_files = None
 
-            if request.excluded_dirs:
-                excluded_dirs = [unquote(dir_path) for dir_path in request.excluded_dirs.split('\n') if dir_path.strip()]
-                logger.info(f"Using custom excluded directories: {excluded_dirs}")
-            if request.excluded_files:
-                excluded_files = [unquote(file_pattern) for file_pattern in request.excluded_files.split('\n') if file_pattern.strip()]
-                logger.info(f"Using custom excluded files: {excluded_files}")
-            if request.included_dirs:
-                included_dirs = [unquote(dir_path) for dir_path in request.included_dirs.split('\n') if dir_path.strip()]
-                logger.info(f"Using custom included directories: {included_dirs}")
-            if request.included_files:
-                included_files = [unquote(file_pattern) for file_pattern in request.included_files.split('\n') if file_pattern.strip()]
-                logger.info(f"Using custom included files: {included_files}")
+                if request.excluded_dirs:
+                    excluded_dirs = [unquote(dir_path) for dir_path in request.excluded_dirs.split('\n') if dir_path.strip()]
+                    logger.info(f"Using custom excluded directories: {excluded_dirs}")
+                if request.excluded_files:
+                    excluded_files = [unquote(file_pattern) for file_pattern in request.excluded_files.split('\n') if file_pattern.strip()]
+                    logger.info(f"Using custom excluded files: {excluded_files}")
+                if request.included_dirs:
+                    included_dirs = [unquote(dir_path) for dir_path in request.included_dirs.split('\n') if dir_path.strip()]
+                    logger.info(f"Using custom included directories: {included_dirs}")
+                if request.included_files:
+                    included_files = [unquote(file_pattern) for file_pattern in request.included_files.split('\n') if file_pattern.strip()]
+                    logger.info(f"Using custom included files: {included_files}")
 
-            request_rag.prepare_retriever(request.repo_url, request.type, request.token, excluded_dirs, excluded_files, included_dirs, included_files)
-            logger.info(f"Retriever prepared for {request.repo_url}")
+                request_rag.prepare_retriever(request.repo_url, request.type, request.token, excluded_dirs, excluded_files, included_dirs, included_files)
+                logger.info(f"Retriever prepared for {request.repo_url}")
         except ValueError as e:
             if "No valid documents with embeddings found" in str(e):
                 logger.error(f"No valid embeddings found: {str(e)}")
@@ -200,7 +208,8 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                 # Try to perform RAG retrieval
                 try:
                     # This will use the actual RAG implementation
-                    retrieved_documents = request_rag(rag_query, language=request.language)
+                    with traced_conversation(conversation_id):
+                        retrieved_documents = request_rag(rag_query, language=request.language)
 
                     if retrieved_documents and retrieved_documents[0].documents:
                         # Format context for the prompt in a more structured way
@@ -460,280 +469,319 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                 },
             )
 
+        requested_model = request.model or model_config.get("model")
+
         # Create a streaming response
         async def response_stream():
-            try:
-                if request.provider == "ollama":
-                    # Get the response and handle it properly using the previously created api_kwargs
-                    response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
-                    # Handle streaming response from Ollama
-                    async for chunk in response:
-                        text = getattr(chunk, 'response', None) or getattr(chunk, 'text', None) or str(chunk)
-                        if text and not text.startswith('model=') and not text.startswith('created_at='):
-                            text = text.replace('<think>', '').replace('</think>', '')
-                            yield text
-                elif request.provider == "openrouter":
-                    try:
-                        # Get the response and handle it properly using the previously created api_kwargs
-                        logger.info("Making OpenRouter API call")
-                        response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
-                        # Handle streaming response from OpenRouter
-                        async for chunk in response:
-                            yield chunk
-                    except Exception as e_openrouter:
-                        logger.error(f"Error with OpenRouter API: {str(e_openrouter)}")
-                        yield f"\nError with OpenRouter API: {str(e_openrouter)}\n\nPlease check that you have set the OPENROUTER_API_KEY environment variable with a valid API key."
-                elif request.provider == "openai":
-                    try:
-                        # Get the response and handle it properly using the previously created api_kwargs
-                        logger.info("Making Openai API call")
-                        response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
-                        # Handle streaming response from Openai
-                        async for chunk in response:
-                           choices = getattr(chunk, "choices", [])
-                           if len(choices) > 0:
-                               delta = getattr(choices[0], "delta", None)
-                               if delta is not None:
-                                    text = getattr(delta, "content", None)
-                                    if text is not None:
-                                        yield text
-                    except Exception as e_openai:
-                        logger.error(f"Error with Openai API: {str(e_openai)}")
-                        yield f"\nError with Openai API: {str(e_openai)}\n\nPlease check that you have set the OPENAI_API_KEY environment variable with a valid API key."
-                elif request.provider == "bedrock":
-                    try:
-                        # Get the response and handle it properly using the previously created api_kwargs
-                        logger.info("Making AWS Bedrock API call")
-                        response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
-                        # Handle response from Bedrock (not streaming yet)
-                        if isinstance(response, str):
-                            yield response
-                        else:
-                            # Try to extract text from the response
-                            yield str(response)
-                    except Exception as e_bedrock:
-                        logger.error(f"Error with AWS Bedrock API: {str(e_bedrock)}")
-                        yield f"\nError with AWS Bedrock API: {str(e_bedrock)}\n\nPlease check that you have set the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables with valid credentials."
-                elif request.provider == "azure":
-                    try:
-                        # Get the response and handle it properly using the previously created api_kwargs
-                        logger.info("Making Azure AI API call")
-                        response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
-                        # Handle streaming response from Azure AI
-                        async for chunk in response:
-                            choices = getattr(chunk, "choices", [])
-                            if len(choices) > 0:
-                                delta = getattr(choices[0], "delta", None)
-                                if delta is not None:
-                                    text = getattr(delta, "content", None)
-                                    if text is not None:
-                                        yield text
-                    except Exception as e_azure:
-                        logger.error(f"Error with Azure AI API: {str(e_azure)}")
-                        yield f"\nError with Azure AI API: {str(e_azure)}\n\nPlease check that you have set the AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, and AZURE_OPENAI_VERSION environment variables with valid values."
-                elif request.provider == "dashscope":
-                    try:
-                        logger.info("Making Dashscope API call")
-                        response = await model.acall(
-                            api_kwargs=api_kwargs, model_type=ModelType.LLM
-                        )
-                        # DashscopeClient.acall with stream=True returns an async
-                        # generator of text chunks
-                        async for text in response:
-                            if text:
-                                yield text
-                    except Exception as e_dashscope:
-                        logger.error(f"Error with Dashscope API: {str(e_dashscope)}")
-                        yield (
-                            f"\nError with Dashscope API: {str(e_dashscope)}\n\n"
-                            "Please check that you have set the DASHSCOPE_API_KEY (and optionally "
-                            "DASHSCOPE_WORKSPACE_ID) environment variables with valid values."
-                        )
-                else:
-                    # Google Generative AI (default provider)
-                    response = model.generate_content(prompt, stream=True)
-                    for chunk in response:
-                        if hasattr(chunk, "text"):
-                            yield chunk.text
+            collected_chunks = []
+            input_token_count = count_tokens(prompt, request.provider)
 
-            except Exception as e_outer:
-                logger.error(f"Error in streaming response: {str(e_outer)}")
-                error_message = str(e_outer)
+            with traced_conversation(conversation_id):
+                with tracer.start_as_current_span(
+                    f"chat.{request.provider}", kind=SpanKind.CLIENT
+                ) as span:
+                    annotate_llm_span(
+                        span,
+                        provider_name=request.provider,
+                        model_name=requested_model,
+                        input_tokens=input_token_count,
+                        conversation_id=conversation_id,
+                    )
 
-                # Check for token limit errors
-                if "maximum context length" in error_message or "token limit" in error_message or "too many tokens" in error_message:
-                    # If we hit a token limit error, try again without context
-                    logger.warning("Token limit exceeded, retrying without context")
                     try:
-                        # Create a simplified prompt without context
-                        simplified_prompt = f"/no_think {system_prompt}\n\n"
-                        if conversation_history:
-                            simplified_prompt += f"<conversation_history>\n{conversation_history}</conversation_history>\n\n"
-
-                        # Include file content in the fallback prompt if it was retrieved
-                        if request.filePath and file_content:
-                            simplified_prompt += f"<currentFileContent path=\"{request.filePath}\">\n{file_content}\n</currentFileContent>\n\n"
-
-                        simplified_prompt += "<note>Answering without retrieval augmentation due to input size constraints.</note>\n\n"
-                        simplified_prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
-
                         if request.provider == "ollama":
-                            simplified_prompt += " /no_think"
-
-                            # Create new api_kwargs with the simplified prompt
-                            fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
-                                input=simplified_prompt,
-                                model_kwargs=model_kwargs,
-                                model_type=ModelType.LLM
+                            response = await model.acall(
+                                api_kwargs=api_kwargs, model_type=ModelType.LLM
                             )
-
-                            # Get the response using the simplified prompt
-                            fallback_response = await model.acall(api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM)
-
-                            # Handle streaming fallback_response from Ollama
-                            async for chunk in fallback_response:
+                            async for chunk in response:
                                 text = getattr(chunk, 'response', None) or getattr(chunk, 'text', None) or str(chunk)
                                 if text and not text.startswith('model=') and not text.startswith('created_at='):
                                     text = text.replace('<think>', '').replace('</think>', '')
+                                    collected_chunks.append(text)
                                     yield text
                         elif request.provider == "openrouter":
                             try:
-                                # Create new api_kwargs with the simplified prompt
-                                fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
-                                    input=simplified_prompt,
-                                    model_kwargs=model_kwargs,
-                                    model_type=ModelType.LLM
+                                logger.info("Making OpenRouter API call")
+                                response = await model.acall(
+                                    api_kwargs=api_kwargs, model_type=ModelType.LLM
                                 )
-
-                                # Get the response using the simplified prompt
-                                logger.info("Making fallback OpenRouter API call")
-                                fallback_response = await model.acall(api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM)
-
-                                # Handle streaming fallback_response from OpenRouter
-                                async for chunk in fallback_response:
+                                async for chunk in response:
+                                    collected_chunks.append(chunk)
                                     yield chunk
-                            except Exception as e_fallback:
-                                logger.error(f"Error with OpenRouter API fallback: {str(e_fallback)}")
-                                yield f"\nError with OpenRouter API fallback: {str(e_fallback)}\n\nPlease check that you have set the OPENROUTER_API_KEY environment variable with a valid API key."
+                            except Exception as e_openrouter:
+                                logger.error(f"Error with OpenRouter API: {str(e_openrouter)}")
+                                error_text = f"\nError with OpenRouter API: {str(e_openrouter)}\n\nPlease check that you have set the OPENROUTER_API_KEY environment variable with a valid API key."
+                                collected_chunks.append(error_text)
+                                yield error_text
                         elif request.provider == "openai":
                             try:
-                                # Create new api_kwargs with the simplified prompt
-                                fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
-                                    input=simplified_prompt,
-                                    model_kwargs=model_kwargs,
-                                    model_type=ModelType.LLM
+                                logger.info("Making Openai API call")
+                                response = await model.acall(
+                                    api_kwargs=api_kwargs, model_type=ModelType.LLM
                                 )
-
-                                # Get the response using the simplified prompt
-                                logger.info("Making fallback Openai API call")
-                                fallback_response = await model.acall(api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM)
-
-                                # Handle streaming fallback_response from Openai
-                                async for chunk in fallback_response:
-                                    text = chunk if isinstance(chunk, str) else getattr(chunk, 'text', str(chunk))
-                                    yield text
-                            except Exception as e_fallback:
-                                logger.error(f"Error with Openai API fallback: {str(e_fallback)}")
-                                yield f"\nError with Openai API fallback: {str(e_fallback)}\n\nPlease check that you have set the OPENAI_API_KEY environment variable with a valid API key."
+                                async for chunk in response:
+                                   choices = getattr(chunk, "choices", [])
+                                   if len(choices) > 0:
+                                       delta = getattr(choices[0], "delta", None)
+                                       if delta is not None:
+                                            text = getattr(delta, "content", None)
+                                            if text is not None:
+                                                collected_chunks.append(text)
+                                                yield text
+                            except Exception as e_openai:
+                                logger.error(f"Error with Openai API: {str(e_openai)}")
+                                error_text = f"\nError with Openai API: {str(e_openai)}\n\nPlease check that you have set the OPENAI_API_KEY environment variable with a valid API key."
+                                collected_chunks.append(error_text)
+                                yield error_text
                         elif request.provider == "bedrock":
                             try:
-                                # Create new api_kwargs with the simplified prompt
-                                fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
-                                    input=simplified_prompt,
-                                    model_kwargs=model_kwargs,
-                                    model_type=ModelType.LLM
+                                logger.info("Making AWS Bedrock API call")
+                                response = await model.acall(
+                                    api_kwargs=api_kwargs, model_type=ModelType.LLM
                                 )
-
-                                # Get the response using the simplified prompt
-                                logger.info("Making fallback AWS Bedrock API call")
-                                fallback_response = await model.acall(api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM)
-
-                                # Handle response from Bedrock
-                                if isinstance(fallback_response, str):
-                                    yield fallback_response
-                                else:
-                                    # Try to extract text from the response
-                                    yield str(fallback_response)
-                            except Exception as e_fallback:
-                                logger.error(f"Error with AWS Bedrock API fallback: {str(e_fallback)}")
-                                yield f"\nError with AWS Bedrock API fallback: {str(e_fallback)}\n\nPlease check that you have set the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables with valid credentials."
+                                text = response if isinstance(response, str) else str(response)
+                                collected_chunks.append(text)
+                                yield text
+                            except Exception as e_bedrock:
+                                logger.error(f"Error with AWS Bedrock API: {str(e_bedrock)}")
+                                error_text = f"\nError with AWS Bedrock API: {str(e_bedrock)}\n\nPlease check that you have set the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables with valid credentials."
+                                collected_chunks.append(error_text)
+                                yield error_text
                         elif request.provider == "azure":
                             try:
-                                # Create new api_kwargs with the simplified prompt
-                                fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
-                                    input=simplified_prompt,
-                                    model_kwargs=model_kwargs,
-                                    model_type=ModelType.LLM
+                                logger.info("Making Azure AI API call")
+                                response = await model.acall(
+                                    api_kwargs=api_kwargs, model_type=ModelType.LLM
                                 )
-
-                                # Get the response using the simplified prompt
-                                logger.info("Making fallback Azure AI API call")
-                                fallback_response = await model.acall(api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM)
-
-                                # Handle streaming fallback response from Azure AI
-                                async for chunk in fallback_response:
+                                async for chunk in response:
                                     choices = getattr(chunk, "choices", [])
                                     if len(choices) > 0:
                                         delta = getattr(choices[0], "delta", None)
                                         if delta is not None:
                                             text = getattr(delta, "content", None)
                                             if text is not None:
+                                                collected_chunks.append(text)
                                                 yield text
-                            except Exception as e_fallback:
-                                logger.error(f"Error with Azure AI API fallback: {str(e_fallback)}")
-                                yield f"\nError with Azure AI API fallback: {str(e_fallback)}\n\nPlease check that you have set the AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, and AZURE_OPENAI_VERSION environment variables with valid values."
+                            except Exception as e_azure:
+                                logger.error(f"Error with Azure AI API: {str(e_azure)}")
+                                error_text = f"\nError with Azure AI API: {str(e_azure)}\n\nPlease check that you have set the AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, and AZURE_OPENAI_VERSION environment variables with valid values."
+                                collected_chunks.append(error_text)
+                                yield error_text
                         elif request.provider == "dashscope":
                             try:
-                                # Create new api_kwargs with the simplified prompt
-                                fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
-                                    input=simplified_prompt,
-                                    model_kwargs=model_kwargs,
-                                    model_type=ModelType.LLM,
+                                logger.info("Making Dashscope API call")
+                                response = await model.acall(
+                                    api_kwargs=api_kwargs, model_type=ModelType.LLM
                                 )
-
-                                logger.info("Making fallback Dashscope API call")
-                                fallback_response = await model.acall(
-                                    api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM
-                                )
-
-                                # DashscopeClient.acall (stream=True) returns an async
-                                # generator of text chunks
-                                async for text in fallback_response:
+                                async for text in response:
                                     if text:
+                                        collected_chunks.append(text)
                                         yield text
-                            except Exception as e_fallback:
-                                logger.error(
-                                    f"Error with Dashscope API fallback: {str(e_fallback)}"
-                                )
-                                yield (
-                                    f"\nError with Dashscope API fallback: {str(e_fallback)}\n\n"
+                            except Exception as e_dashscope:
+                                logger.error(f"Error with Dashscope API: {str(e_dashscope)}")
+                                error_text = (
+                                    f"\nError with Dashscope API: {str(e_dashscope)}\n\n"
                                     "Please check that you have set the DASHSCOPE_API_KEY (and optionally "
                                     "DASHSCOPE_WORKSPACE_ID) environment variables with valid values."
                                 )
+                                collected_chunks.append(error_text)
+                                yield error_text
                         else:
-                            # Google Generative AI fallback (default provider)
-                            model_config = get_model_config(request.provider, request.model)
-                            fallback_model = genai.GenerativeModel(
-                                model_name=model_config["model_kwargs"]["model"],
-                                generation_config={
-                                    "temperature": model_config["model_kwargs"].get("temperature", 0.7),
-                                    "top_p": model_config["model_kwargs"].get("top_p", 0.8),
-                                    "top_k": model_config["model_kwargs"].get("top_k", 40),
-                                },
-                            )
-
-                            fallback_response = fallback_model.generate_content(
-                                simplified_prompt, stream=True
-                            )
-                            for chunk in fallback_response:
+                            response = model.generate_content(prompt, stream=True)
+                            for chunk in response:
                                 if hasattr(chunk, "text"):
+                                    collected_chunks.append(chunk.text)
                                     yield chunk.text
-                    except Exception as e2:
-                        logger.error(f"Error in fallback streaming response: {str(e2)}")
-                        yield f"\nI apologize, but your request is too large for me to process. Please try a shorter query or break it into smaller parts."
-                else:
-                    # For other errors, return the error message
-                    yield f"\nError: {error_message}"
+
+                    except Exception as e_outer:
+                        logger.error(f"Error in streaming response: {str(e_outer)}")
+                        error_message = str(e_outer)
+
+                        if "maximum context length" in error_message or "token limit" in error_message or "too many tokens" in error_message:
+                            logger.warning("Token limit exceeded, retrying without context")
+                            try:
+                                simplified_prompt = f"/no_think {system_prompt}\n\n"
+                                if conversation_history:
+                                    simplified_prompt += f"<conversation_history>\n{conversation_history}</conversation_history>\n\n"
+
+                                if request.filePath and file_content:
+                                    simplified_prompt += f"<currentFileContent path=\"{request.filePath}\">\n{file_content}\n</currentFileContent>\n\n"
+
+                                simplified_prompt += "<note>Answering without retrieval augmentation due to input size constraints.</note>\n\n"
+                                simplified_prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
+                                if request.provider == "ollama":
+                                    simplified_prompt += " /no_think"
+
+                                input_token_count = count_tokens(simplified_prompt, request.provider)
+                                span.set_attribute("deepwiki.fallback_without_context", True)
+
+                                if request.provider == "ollama":
+                                    fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
+                                        input=simplified_prompt,
+                                        model_kwargs=model_kwargs,
+                                        model_type=ModelType.LLM
+                                    )
+                                    fallback_response = await model.acall(
+                                        api_kwargs=fallback_api_kwargs,
+                                        model_type=ModelType.LLM,
+                                    )
+                                    async for chunk in fallback_response:
+                                        text = getattr(chunk, 'response', None) or getattr(chunk, 'text', None) or str(chunk)
+                                        if text and not text.startswith('model=') and not text.startswith('created_at='):
+                                            text = text.replace('<think>', '').replace('</think>', '')
+                                            collected_chunks.append(text)
+                                            yield text
+                                elif request.provider == "openrouter":
+                                    try:
+                                        fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
+                                            input=simplified_prompt,
+                                            model_kwargs=model_kwargs,
+                                            model_type=ModelType.LLM
+                                        )
+                                        logger.info("Making fallback OpenRouter API call")
+                                        fallback_response = await model.acall(
+                                            api_kwargs=fallback_api_kwargs,
+                                            model_type=ModelType.LLM,
+                                        )
+                                        async for chunk in fallback_response:
+                                            collected_chunks.append(chunk)
+                                            yield chunk
+                                    except Exception as e_fallback:
+                                        logger.error(f"Error with OpenRouter API fallback: {str(e_fallback)}")
+                                        error_text = f"\nError with OpenRouter API fallback: {str(e_fallback)}\n\nPlease check that you have set the OPENROUTER_API_KEY environment variable with a valid API key."
+                                        collected_chunks.append(error_text)
+                                        yield error_text
+                                elif request.provider == "openai":
+                                    try:
+                                        fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
+                                            input=simplified_prompt,
+                                            model_kwargs=model_kwargs,
+                                            model_type=ModelType.LLM
+                                        )
+                                        logger.info("Making fallback Openai API call")
+                                        fallback_response = await model.acall(
+                                            api_kwargs=fallback_api_kwargs,
+                                            model_type=ModelType.LLM,
+                                        )
+                                        async for chunk in fallback_response:
+                                            text = chunk if isinstance(chunk, str) else getattr(chunk, 'text', str(chunk))
+                                            collected_chunks.append(text)
+                                            yield text
+                                    except Exception as e_fallback:
+                                        logger.error(f"Error with Openai API fallback: {str(e_fallback)}")
+                                        error_text = f"\nError with Openai API fallback: {str(e_fallback)}\n\nPlease check that you have set the OPENAI_API_KEY environment variable with a valid API key."
+                                        collected_chunks.append(error_text)
+                                        yield error_text
+                                elif request.provider == "bedrock":
+                                    try:
+                                        fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
+                                            input=simplified_prompt,
+                                            model_kwargs=model_kwargs,
+                                            model_type=ModelType.LLM
+                                        )
+                                        logger.info("Making fallback AWS Bedrock API call")
+                                        fallback_response = await model.acall(
+                                            api_kwargs=fallback_api_kwargs,
+                                            model_type=ModelType.LLM,
+                                        )
+                                        text = fallback_response if isinstance(fallback_response, str) else str(fallback_response)
+                                        collected_chunks.append(text)
+                                        yield text
+                                    except Exception as e_fallback:
+                                        logger.error(f"Error with AWS Bedrock API fallback: {str(e_fallback)}")
+                                        error_text = f"\nError with AWS Bedrock API fallback: {str(e_fallback)}\n\nPlease check that you have set the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables with valid credentials."
+                                        collected_chunks.append(error_text)
+                                        yield error_text
+                                elif request.provider == "azure":
+                                    try:
+                                        fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
+                                            input=simplified_prompt,
+                                            model_kwargs=model_kwargs,
+                                            model_type=ModelType.LLM
+                                        )
+                                        logger.info("Making fallback Azure AI API call")
+                                        fallback_response = await model.acall(
+                                            api_kwargs=fallback_api_kwargs,
+                                            model_type=ModelType.LLM,
+                                        )
+                                        async for chunk in fallback_response:
+                                            choices = getattr(chunk, "choices", [])
+                                            if len(choices) > 0:
+                                                delta = getattr(choices[0], "delta", None)
+                                                if delta is not None:
+                                                    text = getattr(delta, "content", None)
+                                                    if text is not None:
+                                                        collected_chunks.append(text)
+                                                        yield text
+                                    except Exception as e_fallback:
+                                        logger.error(f"Error with Azure AI API fallback: {str(e_fallback)}")
+                                        error_text = f"\nError with Azure AI API fallback: {str(e_fallback)}\n\nPlease check that you have set the AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, and AZURE_OPENAI_VERSION environment variables with valid values."
+                                        collected_chunks.append(error_text)
+                                        yield error_text
+                                elif request.provider == "dashscope":
+                                    try:
+                                        fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
+                                            input=simplified_prompt,
+                                            model_kwargs=model_kwargs,
+                                            model_type=ModelType.LLM,
+                                        )
+                                        logger.info("Making fallback Dashscope API call")
+                                        fallback_response = await model.acall(
+                                            api_kwargs=fallback_api_kwargs,
+                                            model_type=ModelType.LLM,
+                                        )
+                                        async for text in fallback_response:
+                                            if text:
+                                                collected_chunks.append(text)
+                                                yield text
+                                    except Exception as e_fallback:
+                                        logger.error(f"Error with Dashscope API fallback: {str(e_fallback)}")
+                                        error_text = (
+                                            f"\nError with Dashscope API fallback: {str(e_fallback)}\n\n"
+                                            "Please check that you have set the DASHSCOPE_API_KEY (and optionally "
+                                            "DASHSCOPE_WORKSPACE_ID) environment variables with valid values."
+                                        )
+                                        collected_chunks.append(error_text)
+                                        yield error_text
+                                else:
+                                    fallback_model_config = get_model_config(
+                                        request.provider, request.model
+                                    )
+                                    fallback_model = genai.GenerativeModel(
+                                        model_name=fallback_model_config["model_kwargs"]["model"],
+                                        generation_config={
+                                            "temperature": fallback_model_config["model_kwargs"].get("temperature", 0.7),
+                                            "top_p": fallback_model_config["model_kwargs"].get("top_p", 0.8),
+                                            "top_k": fallback_model_config["model_kwargs"].get("top_k", 40),
+                                        },
+                                    )
+                                    fallback_response = fallback_model.generate_content(
+                                        simplified_prompt, stream=True
+                                    )
+                                    for chunk in fallback_response:
+                                        if hasattr(chunk, "text"):
+                                            collected_chunks.append(chunk.text)
+                                            yield chunk.text
+                            except Exception as e2:
+                                logger.error(f"Error in fallback streaming response: {str(e2)}")
+                                error_text = "\nI apologize, but your request is too large for me to process. Please try a shorter query or break it into smaller parts."
+                                collected_chunks.append(error_text)
+                                yield error_text
+                        else:
+                            error_text = f"\nError: {error_message}"
+                            collected_chunks.append(error_text)
+                            yield error_text
+                    finally:
+                        annotate_llm_span(
+                            span,
+                            provider_name=request.provider,
+                            model_name=requested_model,
+                            input_tokens=input_token_count,
+                            output_tokens=count_tokens(
+                                "".join(collected_chunks), request.provider
+                            ),
+                            conversation_id=conversation_id,
+                        )
 
         # Return streaming response
         return StreamingResponse(response_stream(), media_type="text/event-stream")

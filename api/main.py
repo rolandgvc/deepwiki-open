@@ -6,11 +6,14 @@ from dotenv import load_dotenv
 # Load environment variables from .env file
 load_dotenv()
 
+from api.introspection import initialize_introspection
 from api.logging_config import setup_logging
 
 # Configure logging
 setup_logging()
 logger = logging.getLogger(__name__)
+
+initialize_introspection()
 
 # Configure watchfiles logger to show file paths
 watchfiles_logger = logging.getLogger("watchfiles.main")
