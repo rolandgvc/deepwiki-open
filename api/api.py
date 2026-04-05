@@ -9,12 +9,23 @@ from datetime import datetime
 from pydantic import BaseModel, Field
 import google.generativeai as genai
 import asyncio
+import logfire
+from introspection_sdk import IntrospectionSpanProcessor
 
 # Configure logging
 from api.logging_config import setup_logging
 
 setup_logging()
 logger = logging.getLogger(__name__)
+
+# Initialize Introspection SDK tracing
+logfire.configure(
+    send_to_logfire="if-token-present",
+    additional_span_processors=[
+        IntrospectionSpanProcessor(service_name="deepwiki-api")
+    ],
+)
+logfire.instrument_openai()
 
 
 # Initialize FastAPI app
